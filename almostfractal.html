@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>ZEN – 3D Fractal Galaxy</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    html, body { margin:0; height:100%; background:#000; overflow:hidden; font-family:system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; }
+    #app { position:fixed; inset:0; }
+    #ui {
+      position:fixed; left:50%; bottom:16px; transform:translateX(-50%);
+      display:flex; flex-wrap:wrap; gap:14px; align-items:center;
+      padding:12px 16px; border-radius:14px; color:#fff;
+      background:rgba(0,0,0,.6); box-shadow:0 12px 32px rgba(0,0,0,.5);
+      backdrop-filter: blur(8px);
+    }
+    #ui label { font-size:12px; opacity:.9; margin-right:6px; white-space:nowrap; }
+    #ui input[type="range"]{ width:170px; }
+    #ui button {
+      padding:6px 10px; border-radius:10px; border:1px solid rgba(255,255,255,.18);
+      background:linear-gradient(180deg, rgba(255,255,255,.10), rgba(255,255,255,.04));
+      color:#fff; cursor:pointer; font-weight:600;
+    }
+  </style>
+</head>
+<body>
+  <div id="app"></div>
+  <div id="ui">
+    <button id="pauseBtn">Pause</button>
+    <label>Color <input id="colorShift" type="range" min="0" max="1" step="0.001" value="0.15"></label>
+    <label>Complexity <input id="complexity" type="range" min="8" max="96" step="1" value="36"></label>
+    <label>Glow <input id="glow" type="range" min="0" max="3" step="0.01" value="1.2"></label>
+    <label>Exposure <input id="exposure" type="range" min="0.5" max="2" step="0.01" value="1.15"></label>
+    <label>Gamma <input id="gamma" type="range" min="1.8" max="2.4" step="0.01" value="2.2"></label>
+    <label>Text Scale <input id="textScale" type="range" min="100" max="1200" step="10" value="520"></label>
+    <button id="resetView">Reset View</button>
+    <button id="shotBtn">Screenshot</button>
+  </div>
+
+  <!-- Three.js modules -->
+  <script type="module">
+    import * as THREE from "https://unpkg.com/three@0.155.0/build/three.module.js";
+    import { OrbitControls } from "https://unpkg.com/three@0.155.0/examples/jsm/controls/OrbitControls.js";
+    import { FontLoader }  from "https://unpkg.com/three@0.155.0/examples/jsm/loaders/FontLoader.js";
+    import { TextGeometry } from "https://unpkg.com/three@0.155.0/examples/jsm/geometries/TextGeometry.js";
+
+    // ---------- Globals ----------
+    let renderer, scene, bgScene, camera, bgCamera, controls;
+    let textMesh, bgQuad;
+    let paused = false;
+    let lastTime = performance.now();
+    let internalScale = 1.0; // dynamic resolution scaler
+    const DPR = Math.min(window.devicePixelRatio || 1, 2);
+
+    // Shared uniforms for both shaders (background and text)
+    const U = {
+      time:       { value: 0 },
+      resolution: { value: new THREE.Vector2(1,1) },
+      zoom:       { value: 1.0 },                  // kept for parity; not used for Orbit
+      offset:     { value: new THREE.Vector2(0,0) },// kept for parity
+      colorShift: { value: 0.15 },
+      complexity: { value: 36.0 },
+      zenOpacity: { value: 1.0 },
+      edgeSoft:   { value: 0.02 },
+      glow:       { value: 1.2 },
+      exposure:   { value: 1.15 },
+      gamma:      { value: 2.2 },
+      textScale:  { value: 520.0 }, // world->pixel mapping for text shader
+    };
+
+    // ---------- Shader chunks ----------
+    const COMMON = /* glsl */`
+      precision highp float;
+
+      uniform float time;
+      uniform vec2  resolution;
+      uniform float colorShift;
+      uniform float complexity;
+      uniform float glow;
+      uniform float exposure;
+      uniform float gamma;
+
+      // hsv -> rgb
+      vec3 hsv(float h, float s, float v){
+        vec4 K = vec4(1., 2./3., 1./3., 3.);
+        vec3 p = abs(fract(vec3(h)+K.xyz)*6.-K.www);
+        return v * mix(vec3(1.), clamp(p-vec3(1.), 0., 1.), s);
+      }
+
+      mat2 rot(float a){ float s=sin(a), c=cos(a); return mat2(c,-s,s,c); }
+
+      // star noise
+      float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7))) * 43758.5453123); }
+
+      // ACES tonemap
+      vec3 ACESFilm(vec3 x){
+        float a=2.51, b=0.03, c=2.43, d=0.59, e=0.14;
+        return clamp((x*(a*x+b))/(x*(c*x+d)+e), 0., 1.);
+      }
+
+      // The fractal field — identical "material" for bg & text
+      vec3 fractalField(vec2 frag, vec2 r){
+        float t = time * 0.2;
+        vec2 zoomed = frag; // already pre-mapped by caller
+        vec3 acc = vec3(0.0);
+        float g=0.0, ee=0.0, s=0.0;
+
+        // outer spectral accumulation
+        for (float i=0.0; i<100.0; i+=1.0){
+          if(i>=85.0) break; // cap at 85 to keep original cadence
+          vec3 p = vec3((zoomed - 0.5*r)/r.y + vec2(0.0, 1.10), g + 0.10);
+          p.zx *= rot(t*0.5);
+          s = 2.0;
+
+          // inner complexity — dynamic, clamped to 96 max
+          int maxIter = int(min(complexity, 96.0));
+          for (int k=0; k<96; ++k){
+            if(k>=maxIter) break;
+            p = vec3(2.0,5.0,2.0) - abs(abs(p)*ee - vec3(5.0,4.0,4.0));
+            float denom = max(dot(p,p), 1e-3);
+            ee = max(1.02, 12.0/denom);
+            s *= ee;
+          }
+          g += mod(length(p.xz), p.y) / s;
+          s = log2(s*0.2);
+          acc += hsv(g*i*0.1 + colorShift, 0.85, clamp(s*0.75, 0.0, 1.0));
+        }
+        acc /= 85.0;
+        return acc;
+      }
+    `;
+
+    // Background: screen-space fractal + stars + vignette
+    const BG_FS = /* glsl */`
+      ${COMMON}
+      varying vec2 vUv;
+
+      void main(){
+        vec2 r = resolution;
+        vec2 frag = vUv * r;                // pixel coords
+        vec3 base = fractalField(frag, r);
+
+        // sparse starfield
+        vec2 uv = vUv*120.0;
+        vec2 i = floor(uv);
+        vec2 f = fract(uv);
+        float n = hash(i);
+        float d = length(f-0.5);
+        float star = smoothstep(0.02, 0.0, d) * step(0.996, n);
+        vec3 starCol = hsv(colorShift + 0.62, 0.35, 1.0) * star * 1.3;
+
+        vec2 ndc = (vUv - 0.5) * 2.0;
+        float vign = smoothstep(1.4, 0.3, length(ndc));
+        vec3 col = base + starCol;
+        col *= mix(0.85, 1.05, vign);
+
+        col = ACESFilm(col * exposure);
+        col = pow(col, vec3(1.0 / gamma));
+        gl_FragColor = vec4(col, 1.0);
+      }
+    `;
+
+    const BG_VS = /* glsl */`
+      varying vec2 vUv;
+      void main(){
+        vUv = uv;
+        gl_Position = vec4(position, 1.0);
+      }
+    `;
+
+    // Text: world-mapped fractal on 3D geometry + subtle Fresnel & glow band
+    const TEXT_VS = /* glsl */`
+      varying vec3 vWorldPos;
+      varying vec3 vNormal;
+      void main(){
+        vNormal = normalize(normalMatrix * normal);
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        vWorldPos = wp.xyz;
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `;
+
+    const TEXT_FS = /* glsl */`
+      ${COMMON}
+      uniform float textScale;   // world->pixel mapping
+      varying vec3 vWorldPos;
+      varying vec3 vNormal;
+
+      void main(){
+        // Map world XZ to pseudo "pixel" space so the same fractal appears on text
+        vec2 r = resolution;
+        vec2 frag = vWorldPos.xz * textScale + 0.5 * r;
+
+        vec3 base = fractalField(frag, r);
+
+        // Edge glow via Fresnel
+        float fresnel = pow(1.0 - abs(dot(normalize(vNormal), vec3(0.0,0.0,1.0))), 2.0);
+        vec3 letters = base * 1.65 + vec3(0.12,0.10,0.16) * glow * fresnel;
+
+        vec3 col = letters;
+        col = ACESFilm(col * exposure);
+        col = pow(col, vec3(1.0 / gamma));
+
+        gl_FragColor = vec4(col, 1.0);
+      }
+    `;
+
+    // ---------- Init ----------
+    const app = document.getElementById('app');
+    renderer = new THREE.WebGLRenderer({ antialias:true, alpha:false, powerPreference:'high-performance' });
+    renderer.setPixelRatio(DPR);
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    app.appendChild(renderer.domElement);
+
+    // Background scene (full-screen quad)
+    bgScene = new THREE.Scene();
+    bgCamera = new THREE.OrthographicCamera(-1,1,1,-1,0,1);
+    const bgMat = new THREE.ShaderMaterial({
+      uniforms: U,
+      vertexShader: BG_VS,
+      fragmentShader: BG_FS,
+      depthWrite:false, depthTest:false
+    });
+    bgQuad = new THREE.Mesh(new THREE.PlaneGeometry(2,2), bgMat);
+    bgScene.add(bgQuad);
+
+    // Foreground scene (3D text)
+    scene = new THREE.Scene();
+    scene.fog = new THREE.Fog(0x000000, 20, 120);
+
+    camera = new THREE.PerspectiveCamera(55, window.innerWidth/window.innerHeight, 0.1, 1000);
+    camera.position.set(0, 6, 22);
+
+    controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.08;
+    controls.minDistance = 8;
+    controls.maxDistance = 80;
+    controls.target.set(0, 3, 0);
+
+    // Lights for a bit of specular definition (shader is unlit; lights only affect clear depth)
+    scene.add(new THREE.AmbientLight(0xffffff, 0.15));
+    const dl = new THREE.DirectionalLight(0xffffff, 0.25); dl.position.set(6,10,8); scene.add(dl);
+
+    // Text material (fractal shader)
+    const textMat = new THREE.ShaderMaterial({
+      uniforms: U,
+      vertexShader: TEXT_VS,
+      fragmentShader: TEXT_FS
+    });
+
+    // Load font and create text
+    const fontLoader = new FontLoader();
+    fontLoader.load("https://unpkg.com/three@0.155.0/examples/fonts/helvetiker_bold.typeface.json", (font)=>{
+      const geo = new TextGeometry("ZEN", {
+        font,
+        size: 6,
+        height: 2.0,           // extrusion depth (3D)
+        bevelEnabled: true,
+        bevelThickness: 0.35,
+        bevelSize: 0.25,
+        bevelSegments: 5,
+        curveSegments: 8
+      });
+      geo.center();
+
+      textMesh = new THREE.Mesh(geo, textMat);
+      textMesh.position.y = 3.0;
+      scene.add(textMesh);
+
+      // subtle rotating group for presence
+      const g = new THREE.Group();
+      g.add(textMesh);
+      scene.add(g);
+    });
+
+    // ---------- UI ----------
+    const $ = (id)=>document.getElementById(id);
+    $("pauseBtn").onclick = ()=>{ paused = !paused; $("pauseBtn").textContent = paused ? "Resume" : "Pause"; };
+    $("colorShift").oninput = e => U.colorShift.value = parseFloat(e.target.value);
+    $("complexity").oninput = e => U.complexity.value = parseFloat(e.target.value);
+    $("glow").oninput       = e => U.glow.value = parseFloat(e.target.value);
+    $("exposure").oninput   = e => U.exposure.value = parseFloat(e.target.value);
+    $("gamma").oninput      = e => U.gamma.value = parseFloat(e.target.value);
+    $("textScale").oninput  = e => U.textScale.value = parseFloat(e.target.value);
+
+    $("resetView").onclick = ()=>{
+      controls.target.set(0,3,0);
+      camera.position.set(0,6,22);
+      controls.update();
+    };
+
+    $("shotBtn").onclick = ()=>{
+      const prev = renderer.getPixelRatio();
+      renderer.setPixelRatio(Math.min(DPR*1.5, 3));
+      renderFrame(0); // draw once at higher res
+      renderer.domElement.toBlob((blob)=>{
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = `ZEN-${Date.now()}.png`;
+        a.click();
+        URL.revokeObjectURL(a.href);
+      });
+      renderer.setPixelRatio(prev);
+    };
+
+    // ---------- Resize ----------
+    function onResize(){
+      const w = Math.floor(window.innerWidth * internalScale);
+      const h = Math.floor(window.innerHeight * internalScale);
+      renderer.setSize(w, h, false);
+      renderer.setPixelRatio(DPR);
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      U.resolution.value.set(w, h);
+    }
+    window.addEventListener('resize', onResize, {passive:true});
+    onResize();
+
+    // ---------- Animation ----------
+    function renderFrame(dt){
+      // background pass
+      renderer.autoClear = true;
+      renderer.render(bgScene, bgCamera);
+
+      // foreground pass
+      renderer.autoClear = false;
+      renderer.clearDepth();
+      renderer.render(scene, camera);
+    }
+
+    function animate(){
+      requestAnimationFrame(animate);
+      const now = performance.now();
+      const dt = Math.min((now - lastTime) / 1000, 0.1);
+      lastTime = now;
+
+      if(!paused) U.time.value += dt;
+
+      // controls
+      controls.update();
+
+      // dynamic resolution scaling (simple)
+      const start = performance.now();
+      renderFrame(dt);
+      const frame = performance.now() - start;
+      // if heavy, scale down a bit; if light, recover
+      if(frame > 20 && internalScale > 0.8){ internalScale -= 0.02; onResize(); }
+      else if(frame < 14 && internalScale < 1.0){ internalScale += 0.02; onResize(); }
+    }
+    document.addEventListener("visibilitychange", ()=>{ if(document.hidden) paused = true; });
+    animate();
+  </script>
+</body>
+</html>
